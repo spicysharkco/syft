@@ -16,14 +16,31 @@ import (
 	"github.com/anchore/syft/syft/pkg/cataloger/internal/licenses"
 )
 
+type ociModelResolver interface {
+	file.Resolver
+	file.OCIMediaTypeResolver
+}
+
 // resolveSafeTensorsOCIIdentity handles the OCI-artifact case
 func resolveSafeTensorsOCIIdentity(ctx context.Context, resolver file.Resolver, md *pkg.SafeTensorsModelInfo) safeTensorsIdentity {
-	ociResolver, ok := resolver.(file.OCIMediaTypeResolver)
+	ociResolver, ok := resolver.(ociModelResolver)
 	if !ok {
 		return safeTensorsIdentity{}
 	}
 
-	modelFileLocs, err := ociResolver.FilesByMediaType(dockerAIModelFileMediaType)
+	weights, err := ociResolver.FilesByMediaType(internal.ModelPackRawWeightMediaType)
+	if err != nil {
+		return safeTensorsIdentity{}
+	}
+	if len(weights) > 0 {
+		return modelPackIdentity(ctx, ociResolver, len(weights), md.ShardCount)
+	}
+
+	return dockerAIIdentity(ctx, ociResolver, md)
+}
+
+func dockerAIIdentity(ctx context.Context, resolver ociModelResolver, md *pkg.SafeTensorsModelInfo) safeTensorsIdentity {
+	modelFileLocs, err := resolver.FilesByMediaType(dockerAIModelFileMediaType)
 	if err != nil {
 		log.Debugf("failed to list docker AI model-file layers: %v", err)
 	}
@@ -75,7 +92,7 @@ func resolveSafeTensorsOCIIdentity(ctx context.Context, resolver file.Resolver, 
 
 	// License precedence: a dedicated vnd.docker.ai.license layer
 	// outranks the free-text license field in a model card's README frontmatter.
-	licLocs, err := ociResolver.FilesByMediaType(dockerAILicenseMediaType)
+	licLocs, err := resolver.FilesByMediaType(dockerAILicenseMediaType)
 	if err != nil {
 		log.Debugf("failed to list docker AI license layers: %v", err)
 	}
@@ -88,6 +105,44 @@ func resolveSafeTensorsOCIIdentity(ctx context.Context, resolver file.Resolver, 
 	}
 
 	return id
+}
+
+// ModelPack keeps its model name and declared licenses in the config descriptor.
+// The weight headers remain the only source of parameters and tensor counts.
+func modelPackIdentity(ctx context.Context, resolver ociModelResolver, weights, parsed int) safeTensorsIdentity {
+	// Each raw weight contributes one parsed header. Preserve the
+	// parser diagnostic without reporting a partial shard set.
+	if weights != parsed {
+		return safeTensorsIdentity{}
+	}
+	configs, err := resolver.FilesByMediaType(internal.ModelPackConfigMediaType)
+	if err != nil || len(configs) != 1 {
+		log.Debugf("expected one ModelPack config, found %d: %v", len(configs), err)
+		return safeTensorsIdentity{}
+	}
+	loc := configs[0]
+	rc, err := resolver.FileContentsByLocation(loc)
+	if err != nil {
+		log.Debugf("failed to open ModelPack config: %v", err)
+		return safeTensorsIdentity{}
+	}
+	defer internal.CloseAndLogError(rc, loc.FullNestedPath())
+	body, err := readBounded(rc, maxModelConfigBlobSize)
+	if err != nil {
+		log.Debugf("failed to read ModelPack config: %v", err)
+		return safeTensorsIdentity{}
+	}
+	var cfg internal.ModelPackConfig
+	if err := json.Unmarshal(body, &cfg); err != nil {
+		log.Debugf("failed to decode ModelPack config: %v", err)
+		return safeTensorsIdentity{}
+	}
+	return safeTensorsIdentity{
+		fallbackName: ociImageRefBasename(resolver),
+		nameOrPath:   cfg.Descriptor.Name,
+		licenses:     pkg.NewLicensesFromValuesWithContext(ctx, cfg.Descriptor.Licenses...),
+		supporting:   []file.Location{loc},
+	}
 }
 
 // ociImageReferencer is the minimal capability ociImageRefBasename needs: a

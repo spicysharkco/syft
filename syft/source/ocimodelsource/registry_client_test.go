@@ -24,6 +24,21 @@ func TestIsModelArtifact(t *testing.T) {
 			expected: true,
 		},
 		{
+			name: "ModelPack v1",
+			manifest: &v1.Manifest{
+				ArtifactType: "application/vnd.cncf.model.manifest.v1+json",
+				Config:       v1.Descriptor{MediaType: "application/vnd.cncf.model.config.v1+json"},
+			},
+			expected: true,
+		},
+		{
+			name: "ModelPack config without the model artifact type",
+			manifest: &v1.Manifest{
+				Config: v1.Descriptor{MediaType: "application/vnd.cncf.model.config.v1+json"},
+			},
+			expected: false,
+		},
+		{
 			name: "container image",
 			manifest: &v1.Manifest{
 				Config: v1.Descriptor{

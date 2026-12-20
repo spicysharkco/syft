@@ -222,3 +222,47 @@ func TestGGUFCataloger_ociLayers(t *testing.T) {
 	require.True(t, ok)
 	assert.Len(t, header.Parts, 1)
 }
+
+// A raw ModelPack weight has no format-specific media type. The source
+// selects SafeTensors layers before handing them to the cataloger.
+func TestSafeTensorsCataloger_ModelPack(t *testing.T) {
+	dir := t.TempDir()
+	weights := buildSafeTensorsFile(t, nil, map[string]safeTensorsEntry{
+		"tensor": {DType: "F32", Shape: []int64{2, 3}, DataOffsets: []int64{0, 24}},
+	})
+	config := []byte(`{"descriptor":{"name":"org/example","licenses":["Apache-2.0"]},"config":{"format":"safetensors"}}`)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config"), config, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "weight"), weights, 0o600))
+	layers := map[string]fileresolver.LayerInfo{
+		"sha256:cfg":    {TempPath: filepath.Join(dir, "config"), MediaType: "application/vnd.cncf.model.config.v1+json"},
+		"sha256:weight": {TempPath: filepath.Join(dir, "weight"), MediaType: "application/vnd.cncf.model.weight.v1.raw"},
+	}
+	resolver := fileresolver.NewContainerImageModel(dir, layers, "example/fallback:latest")
+	pkgs, _, err := NewSafeTensorsCataloger().Catalog(t.Context(), resolver)
+	require.NoError(t, err)
+	require.Len(t, pkgs, 1)
+	assert.Equal(t, "example", pkgs[0].Name)
+	assertHasLicense(t, pkgs[0], "Apache-2.0")
+	md := pkgs[0].Metadata.(pkg.SafeTensorsModelInfo)
+	assert.Equal(t, uint64(6), md.Parameters)
+	assert.Equal(t, uint64(1), md.TensorCount)
+
+	// A raw layer without its ModelPack config must not pick up the
+	// Docker reference fallback and silently lose its declared license.
+	withoutConfig := fileresolver.NewContainerImageModel(dir, map[string]fileresolver.LayerInfo{
+		"sha256:weight": layers["sha256:weight"],
+	}, "example/fallback:latest")
+	incomplete, _, err := NewSafeTensorsCataloger().Catalog(t.Context(), withoutConfig)
+	require.NoError(t, err)
+	assert.Empty(t, incomplete)
+
+	// A second shard with a broken header must not turn the first shard
+	// into a plausible but incomplete single-file model.
+	broken := filepath.Join(dir, "broken")
+	require.NoError(t, os.WriteFile(broken, []byte("short"), 0o600))
+	layers["sha256:broken"] = fileresolver.LayerInfo{TempPath: broken, MediaType: "application/vnd.cncf.model.weight.v1.raw"}
+	resolver = fileresolver.NewContainerImageModel(dir, layers, "example/fallback:latest")
+	pkgs, _, err = NewSafeTensorsCataloger().Catalog(t.Context(), resolver)
+	require.Error(t, err)
+	assert.Empty(t, pkgs)
+}

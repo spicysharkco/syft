@@ -5,6 +5,7 @@ including support for GGUF (GPT-Generated Unified Format) and SafeTensors model 
 package ai
 
 import (
+	"github.com/anchore/syft/internal"
 	"github.com/anchore/syft/syft/pkg"
 	"github.com/anchore/syft/syft/pkg/cataloger/generic"
 )
@@ -30,7 +31,7 @@ func NewGGUFCataloger() pkg.Cataloger {
 }
 
 // NewSafeTensorsCataloger returns a cataloger for SafeTensors model files,
-// covering three discovery paths:
+// covering the following discovery paths:
 //   - **/*.safetensors files (single-file models and individual shards;
 //     header-only parse)
 //   - application/vnd.docker.ai.model.config.v0.1+json / v0.2+json OCI layers
@@ -38,6 +39,7 @@ func NewGGUFCataloger() pkg.Cataloger {
 //   - application/vnd.docker.ai.safetensors OCI layers (per-shard JSON headers,
 //     fetched as a prefix by the OCI model source; emitted as nameless
 //     packages and merged into the config-derived package as Parts)
+//   - ModelPack raw weights identified as SafeTensors by the OCI source
 //
 // model.safetensors.index.json files are intentionally not parsed today: the
 // index describes how tensors map to shards but contributes no metadata the
@@ -48,6 +50,6 @@ func NewSafeTensorsCataloger() pkg.Cataloger {
 	return generic.NewCataloger(safeTensorsCatalogerName).
 		WithParserByGlobs(parseSafeTensorsFile, "**/*.safetensors").
 		WithParserByMediaType(parseSafeTensorsOCIConfig, dockerAIModelConfigMediaTypes...).
-		WithParserByMediaType(parseSafeTensorsOCILayer, dockerAISafeTensorsMediaType).
+		WithParserByMediaType(parseSafeTensorsOCILayer, dockerAISafeTensorsMediaType, internal.ModelPackRawWeightMediaType).
 		WithResolvingProcessors(safeTensorsMergeProcessor)
 }

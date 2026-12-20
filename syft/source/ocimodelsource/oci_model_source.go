@@ -84,7 +84,7 @@ func validateAndFetchArtifact(ctx context.Context, client *registryClient, refer
 	return art, nil
 }
 
-// fetchAndStoreModelHeaders fetches the blobs needed to catalog a Docker AI
+// fetchAndStoreModelHeaders fetches the blobs needed to catalog an OCI
 // model artifact and stores them on disk so the ContainerImageModel resolver
 // can serve them by media type
 func fetchAndStoreModelHeaders(ctx context.Context, client *registryClient, artifact *modelArtifact) (string, *fileresolver.ContainerImageModel, error) {
@@ -112,7 +112,7 @@ func fetchAndStoreModelHeaders(ctx context.Context, client *registryClient, arti
 	}
 
 	// For SafeTensors artifacts, expose the model-config blob to the resolver
-	// so parseSafeTensorsOCIConfig can match it by media type.
+	// so the cataloger can read format-specific metadata.
 	if artifact.Format == modelFormatSafeTensors && len(artifact.RawConfig) > 0 {
 		li, err := storeConfigBlobAsLayer(artifact, tempDir)
 		if err != nil {
@@ -138,13 +138,21 @@ func fetchAndStoreModelHeaders(ctx context.Context, client *registryClient, arti
 	// SafeTensors weight-layer headers. We only pull the leading
 	// maxSafeTensorsHeaderBytes
 	if artifact.Format == modelFormatSafeTensors {
+		retained := false
 		for _, layer := range artifact.SafeTensorsLayers {
 			li, err := fetchSafeTensorsLayerHeader(ctx, client, artifact.Reference, layer, tempDir)
 			if err != nil {
 				cleanup()
 				return "", nil, err
 			}
-			layerFiles[layer.Digest.String()] = li
+			if li != nil {
+				layerFiles[layer.Digest.String()] = *li
+				retained = true
+			}
+		}
+		if !retained {
+			cleanup()
+			return "", nil, fmt.Errorf("model artifact has no SafeTensors weights after excluding training settings")
 		}
 	}
 
@@ -210,20 +218,25 @@ func fetchSingleGGUFHeader(ctx context.Context, client *registryClient, ref name
 }
 
 // fetchSafeTensorsLayerHeader fetches the leading bytes of a SafeTensors weight
-// layer (enough to cover the JSON header) and writes them to a temp file
-func fetchSafeTensorsLayerHeader(ctx context.Context, client *registryClient, ref name.Reference, layer v1.Descriptor, tempDir string) (fileresolver.LayerInfo, error) {
+// layer (enough to cover the JSON header) and writes them to a temp file.
+// ModelPack training settings are skipped and return no layer.
+func fetchSafeTensorsLayerHeader(ctx context.Context, client *registryClient, ref name.Reference, layer v1.Descriptor, tempDir string) (*fileresolver.LayerInfo, error) {
 	headerData, err := client.fetchBlobRange(ctx, ref, layer.Digest, maxSafeTensorsHeaderBytes)
 	if err != nil {
-		return fileresolver.LayerInfo{}, fmt.Errorf("failed to fetch safetensors layer header: %w", err)
+		return nil, fmt.Errorf("failed to fetch safetensors layer header: %w", err)
+	}
+
+	if isModelPackTrainingArgs(layer, headerData) {
+		return nil, nil
 	}
 
 	safeDigest := strings.ReplaceAll(layer.Digest.String(), ":", "-")
 	tempPath := filepath.Join(tempDir, safeDigest+".safetensors")
 	if err := os.WriteFile(tempPath, headerData, 0600); err != nil {
-		return fileresolver.LayerInfo{}, fmt.Errorf("failed to write temp file: %w", err)
+		return nil, fmt.Errorf("failed to write temp file: %w", err)
 	}
 
-	return fileresolver.LayerInfo{
+	return &fileresolver.LayerInfo{
 		TempPath:  tempPath,
 		MediaType: string(layer.MediaType),
 	}, nil

@@ -74,6 +74,21 @@ podman unshare syft --from containers-storage localhost/myimage:latest
 
 This is included in the Linux release binaries. When building from source, add `-tags containers_image_openpgp,exclude_graphdriver_btrfs`.
 
+### ModelPack artifacts
+
+Use `--from oci-model` to scan raw SafeTensors weights in a [ModelPack v1](https://github.com/modelpack/model-spec/blob/main/docs/spec.md) artifact.
+
+```bash
+syft scan --from oci-model ai/smollm2:135m-safetensors
+```
+
+Syft reads the model config and the start of each weight layer. If the config omits the format,
+each raw weight needs a `.safetensors` filename. A model that also includes a Trainer ZIP as
+a raw `training_args.bin` layer must declare `config.format` as `safetensors`.
+Syft uses the header shapes for parameter counts
+and reports the licenses declared in the model descriptor. Archived weights and ModelPack GGUF
+are currently unsupported.
+
 > [!TIP]
 > **Check out the [Getting Started guide](https://oss.anchore.com/docs/guides/sbom/getting-started/)** to explore all of the capabilities and features.
 >

@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
@@ -109,4 +110,32 @@ func assertServesBytes(t *testing.T, resolver *fileresolver.ContainerImageModel,
 	got, err := io.ReadAll(rc)
 	require.NoError(t, err)
 	assert.Equal(t, want, got)
+}
+
+func TestFetchAndStore_ModelPackSettingsOnly(t *testing.T) {
+	server := httptest.NewServer(registry.New(registry.Logger(stdlog.New(io.Discard, "", 0))))
+	defer server.Close()
+	u, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	ref, err := name.ParseReference("localhost:" + u.Port() + "/testmodel:latest")
+	require.NoError(t, err)
+	const mediaType = "application/vnd.cncf.model.weight.v1.raw"
+	settings := static.NewLayer([]byte("PK\x03\x04"), mediaType)
+	require.NoError(t, remote.WriteLayer(ref.Context(), settings))
+	digest, err := settings.Digest()
+	require.NoError(t, err)
+	art := &modelArtifact{
+		Reference: ref,
+		Format:    modelFormatSafeTensors,
+		SafeTensorsLayers: []v1.Descriptor{{
+			MediaType: mediaType, Digest: digest,
+			Annotations: map[string]string{"org.cncf.model.filepath": "training_args.bin"},
+		}},
+	}
+	client := newRegistryClient(&image.RegistryOptions{InsecureUseHTTP: true})
+	dir, _, err := fetchAndStoreModelHeaders(t.Context(), client, art)
+	if dir != "" {
+		defer os.RemoveAll(dir)
+	}
+	require.ErrorContains(t, err, "no SafeTensors weights")
 }

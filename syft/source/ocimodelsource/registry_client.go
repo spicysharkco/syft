@@ -1,6 +1,7 @@
 package ocimodelsource
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path"
 	"strings"
 
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -33,6 +35,8 @@ const (
 	// model.file covers README.md / config.json / tokenizer.json / generation_config.json.
 	modelFileMediaType = "application/vnd.docker.ai.model.file"
 	licenseMediaType   = "application/vnd.docker.ai.license"
+
+	modelPackArtifactType = "application/vnd.cncf.model.manifest.v1+json"
 
 	// Weight format labels surfaced on modelArtifact.Format.
 	modelFormatGGUF        = "gguf"
@@ -135,8 +139,8 @@ type modelArtifact struct {
 	RawConfig      []byte
 	ManifestDigest string
 
-	// Format identifies the weight storage format advertised by the manifest's
-	// layer media types. Empty means no recognized weight layers were found.
+	// Format identifies the weight format from the layer descriptors and config.
+	// Empty means no recognized weight layers were found.
 	Format string
 
 	// GGUFLayers are descriptors for layers carrying GGUF-format weights.
@@ -172,6 +176,13 @@ func (c *registryClient) fetchModelArtifact(ctx context.Context, refStr string) 
 		return nil, fmt.Errorf("%w (config media type: %s)", errNotModelArtifact, manifest.Config.MediaType)
 	}
 
+	if manifest.Config.MediaType == internal.ModelPackConfigMediaType && manifest.Config.Size < 0 {
+		return nil, fmt.Errorf("negative ModelPack config size: %d", manifest.Config.Size)
+	}
+	if manifest.Config.MediaType == internal.ModelPackConfigMediaType && manifest.Config.Size > internal.MaxModelConfigBlobSize {
+		return nil, fmt.Errorf("ModelPack config exceeds %d bytes", internal.MaxModelConfigBlobSize)
+	}
+
 	img, err := desc.Image()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get image: %w", err)
@@ -187,9 +198,17 @@ func (c *registryClient) fetchModelArtifact(ctx context.Context, refStr string) 
 		return nil, fmt.Errorf("failed to get raw config: %w", err)
 	}
 
-	ggufLayers := extractGGUFLayers(manifest)
-	safetensorsLayers := extractSafeTensorsLayers(manifest)
-	companionLayers := extractCompanionLayers(manifest)
+	var ggufLayers, safetensorsLayers, companionLayers []v1.Descriptor
+	if manifest.Config.MediaType == internal.ModelPackConfigMediaType {
+		safetensorsLayers, err = modelPackSafeTensorsLayers(manifest, rawConfig)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		ggufLayers = extractGGUFLayers(manifest)
+		safetensorsLayers = extractSafeTensorsLayers(manifest)
+		companionLayers = extractCompanionLayers(manifest)
+	}
 
 	return &modelArtifact{
 		Reference:         ref,
@@ -222,7 +241,66 @@ func detectModelFormat(ggufCount, safetensorsCount int) string {
 
 // isModelArtifact checks if the manifest represents a model artifact.
 func isModelArtifact(manifest *v1.Manifest) bool {
-	return strings.HasPrefix(string(manifest.Config.MediaType), modelConfigMediaTypePrefix)
+	return strings.HasPrefix(string(manifest.Config.MediaType), modelConfigMediaTypePrefix) ||
+		(manifest.ArtifactType == modelPackArtifactType && manifest.Config.MediaType == internal.ModelPackConfigMediaType)
+}
+
+// ModelPack raw weights share one media type across formats. Require a
+// consistent format for every weight before fetching any of them. Staging
+// only some shards would make an incomplete model look complete.
+func modelPackSafeTensorsLayers(manifest *v1.Manifest, rawConfig []byte) ([]v1.Descriptor, error) {
+	if len(rawConfig) > internal.MaxModelConfigBlobSize {
+		return nil, fmt.Errorf("ModelPack config exceeds %d bytes", internal.MaxModelConfigBlobSize)
+	}
+	var cfg internal.ModelPackConfig
+	if err := json.Unmarshal(rawConfig, &cfg); err != nil {
+		return nil, fmt.Errorf("failed to read ModelPack config: %w", err)
+	}
+	format := cfg.Config.Format
+	if format != "" && !strings.EqualFold(format, modelFormatSafeTensors) {
+		return nil, fmt.Errorf("unsupported ModelPack weight format %q", format)
+	}
+
+	// The resolver uses the digest as its key for both config and weights.
+	seen := map[v1.Hash]bool{manifest.Config.Digest: true}
+	var weights []v1.Descriptor
+	for _, layer := range manifest.Layers {
+		if layer.MediaType != internal.ModelPackRawWeightMediaType {
+			if strings.HasPrefix(string(layer.MediaType), "application/vnd.cncf.model.weight.") &&
+				!strings.HasPrefix(string(layer.MediaType), "application/vnd.cncf.model.weight.config.") {
+				return nil, fmt.Errorf("unsupported ModelPack weight media type %q", layer.MediaType)
+			}
+			continue
+		}
+		if seen[layer.Digest] {
+			return nil, fmt.Errorf("duplicate ModelPack blob digest %s", layer.Digest)
+		}
+		seen[layer.Digest] = true
+		ext := strings.ToLower(path.Ext(modelPackFilename(layer)))
+		// An explicit format allows opaque names. Without it, require
+		// a SafeTensors suffix. Never select a named GGUF or ONNX file.
+		if (format == "" && ext != ".safetensors") || ext == ".gguf" || ext == ".onnx" {
+			return nil, fmt.Errorf("cannot identify ModelPack weight %s as SafeTensors", layer.Digest)
+		}
+		weights = append(weights, layer)
+	}
+	return weights, nil
+}
+
+// Annotations are hints only. Staging uses the digest as the filename.
+func modelPackFilename(layer v1.Descriptor) string {
+	if filename := layer.Annotations["org.cncf.model.filepath"]; filename != "" {
+		return filename
+	}
+	return layer.Annotations["org.opencontainers.image.title"]
+}
+
+// Docker Hub can mark the Transformers Trainer ZIP as a raw weight
+// alongside model.safetensors. A filename alone cannot rule out a shard.
+func isModelPackTrainingArgs(layer v1.Descriptor, header []byte) bool {
+	return layer.MediaType == internal.ModelPackRawWeightMediaType &&
+		path.Base(modelPackFilename(layer)) == "training_args.bin" &&
+		bytes.HasPrefix(header, []byte("PK\x03\x04"))
 }
 
 // extractGGUFLayers extracts GGUF layer descriptors from the manifest.
@@ -273,8 +351,8 @@ func (c *registryClient) fetchBlobRange(ctx context.Context, ref name.Reference,
 		return nil, fmt.Errorf("failed to fetch layer: %w", err)
 	}
 
-	// Compressed() returns the raw stored blob. Docker AI weight/companion layers
-	// are stored uncompressed (their media types carry no +gzip suffix), so this
+	// Compressed() returns the raw stored blob. The selected ModelPack and Docker AI
+	// layers are stored uncompressed (their media types carry no +gzip suffix), so this
 	// is the header bytes as-is. A gzip-compressed layer would parse as garbage
 	// downstream rather than being transparently decompressed here.
 	reader, err := layer.Compressed()

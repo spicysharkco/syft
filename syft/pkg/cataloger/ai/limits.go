@@ -16,7 +16,7 @@ const (
 	maxReadmePrefixSize    = 1 * 1024 * 1024 // dir scans; OCI README layers use maxModelFileLayerSize
 	maxModelFileLayerSize  = 4 * 1024 * 1024
 	maxLicensePrefixSize   = 64 * 1024
-	maxModelConfigBlobSize = 1 * 1024 * 1024
+	maxModelConfigBlobSize = internal.MaxModelConfigBlobSize
 	maxFrontmatterSize     = 256 * 1024
 	maxFrontmatterValues   = 32
 	maxModelNameLength     = 256
